@@ -6,6 +6,7 @@ import (
 
 	config_util "github.com/prometheus/common/config"
 	"github.com/prometheus/common/model"
+	"github.com/prometheus/common/version"
 
 	"github.com/jacksontj/promxy/pkg/promclient"
 
@@ -14,6 +15,9 @@ import (
 )
 
 var (
+	// defaultUserAgent is the default user agent for promxy
+	defaultUserAgent = fmt.Sprintf("promxy/%s", version.Version)
+
 	// DefaultConfig is the Default base promxy configuration
 	DefaultConfig = Config{
 		AntiAffinity:        time.Second * 10,
@@ -26,6 +30,7 @@ var (
 		PreferMax:           false,
 		HTTPConfig: HTTPClientConfig{
 			DialTimeout: time.Millisecond * 200, // Default dial timeout of 200ms
+			UserAgent:   defaultUserAgent,
 		},
 	}
 )
@@ -249,6 +254,7 @@ func (c *Config) MarshalYAML() (interface{}, error) {
 // HTTPClientConfig extends prometheus' HTTPClientConfig
 type HTTPClientConfig struct {
 	DialTimeout time.Duration                `yaml:"dial_timeout"`
+	UserAgent   string                       `yaml:"user_agent,omitempty"`
 	HTTPConfig  config_util.HTTPClientConfig `yaml:",inline"`
 }
 

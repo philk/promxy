@@ -357,6 +357,11 @@ func (s *ServerGroup) ApplyConfig(cfg *Config) error {
 		rt = config_util.NewBasicAuthRoundTripper(cfg.HTTPConfig.HTTPConfig.BasicAuth.Username, cfg.HTTPConfig.HTTPConfig.BasicAuth.Password, cfg.HTTPConfig.HTTPConfig.BasicAuth.PasswordFile, rt)
 	}
 
+	// Set user agent if configured
+	if cfg.HTTPConfig.UserAgent != "" {
+		rt = config_util.NewUserAgentRoundTripper(cfg.HTTPConfig.UserAgent, rt)
+	}
+
 	s.client = &http.Client{Transport: rt}
 
 	if err := s.targetManager.ApplyConfig(map[string]discovery.Configs{"foo": cfg.ServiceDiscoveryConfigs}); err != nil {
