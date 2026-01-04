@@ -8,6 +8,8 @@ import (
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/storage"
+
+	"github.com/jacksontj/promxy/pkg/mempool"
 )
 
 // WarningsConvert simply converts v1.Warnings to storage.Warnings
@@ -111,8 +113,9 @@ func MergeValues(antiAffinityBuffer model.Time, a, b model.Value, preferMax bool
 	case model.Vector:
 		bTyped := b.(model.Vector)
 
-		newValue := make(model.Vector, 0, len(aTyped)+len(bTyped))
-		fingerPrintMap := make(map[model.Fingerprint]int)
+		newValue := mempool.Pool.GetVector(len(aTyped) + len(bTyped))
+		fingerPrintMap := mempool.Pool.GetFingerprintMap()
+		defer mempool.Pool.PutFingerprintMap(fingerPrintMap)
 
 		addItem := func(item *model.Sample) {
 			finger := item.Metric.Fingerprint()
@@ -142,8 +145,9 @@ func MergeValues(antiAffinityBuffer model.Time, a, b model.Value, preferMax bool
 	case model.Matrix:
 		bTyped := b.(model.Matrix)
 
-		newValue := make(model.Matrix, 0, len(aTyped)+len(bTyped))
-		fingerPrintMap := make(map[model.Fingerprint]int)
+		newValue := mempool.Pool.GetMatrix(len(aTyped) + len(bTyped))
+		fingerPrintMap := mempool.Pool.GetFingerprintMap()
+		defer mempool.Pool.PutFingerprintMap(fingerPrintMap)
 
 		addStream := func(stream *model.SampleStream) {
 			finger := stream.Metric.Fingerprint()
@@ -207,7 +211,7 @@ func MergeSampleStream(antiAffinityBuffer model.Time, a, b *model.SampleStream, 
 		b = tmp
 	}
 
-	newValues := make([]model.SamplePair, 0, len(a.Values))
+	newValues := mempool.Pool.GetSamplePairSlice(len(a.Values) + len(b.Values))
 
 	bOffset := 0
 	aStartBuffered := a.Values[0].Timestamp - antiAffinityBuffer
@@ -297,4 +301,51 @@ func MergeSampleStream(antiAffinityBuffer model.Time, a, b *model.SampleStream, 
 		Metric: a.Metric,
 		Values: newValues,
 	}, nil
+}
+
+// MergeValuesWithLimits merges values with limit checking to prevent memory exhaustion
+func MergeValuesWithLimits(antiAffinityBuffer model.Time, a, b model.Value, preferMax bool, maxSeries, maxSamplesPerSeries int, maxResponseSize int64) (model.Value, error) {
+	result, err := MergeValues(antiAffinityBuffer, a, b, preferMax)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := CheckValueLimits(result, maxSeries, maxSamplesPerSeries, maxResponseSize); err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+// CheckValueLimits checks if a value exceeds configured limits
+func CheckValueLimits(v model.Value, maxSeries, maxSamplesPerSeries int, maxResponseSize int64) error {
+	if v == nil {
+		return nil
+	}
+
+	// Check series count
+	if maxSeries > 0 {
+		count := CountSeries(v)
+		if count > maxSeries {
+			return NewMaxSeriesError(count, maxSeries)
+		}
+	}
+
+	// Check samples per series
+	if maxSamplesPerSeries > 0 {
+		maxSamples := MaxSamplesInValue(v)
+		if maxSamples > maxSamplesPerSeries {
+			return NewMaxSamplesPerSeriesError(maxSamples, maxSamplesPerSeries)
+		}
+	}
+
+	// Check response size
+	if maxResponseSize > 0 {
+		size := EstimateValueSize(v)
+		if size > maxResponseSize {
+			return NewMaxResponseSizeError(size, maxResponseSize)
+		}
+	}
+
+	return nil
 }

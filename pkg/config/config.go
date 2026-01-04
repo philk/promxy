@@ -60,4 +60,40 @@ func (c *Config) String() string {
 type PromxyConfig struct {
 	// Config for each of the server groups promxy is configured to aggregate
 	ServerGroups []*servergroup.Config `yaml:"server_groups"`
+
+	// QueryLimits contains configuration for limiting query resource usage
+	QueryLimits QueryLimitsConfig `yaml:"query_limits"`
+}
+
+// QueryLimitsConfig contains settings to limit query resource usage and prevent
+// memory exhaustion from problematic queries
+type QueryLimitsConfig struct {
+	// MaxSeries limits the maximum number of series a single query can return.
+	// Queries returning more series than this limit will be rejected with an error.
+	// Default: 0 (no limit)
+	MaxSeries int `yaml:"max_series"`
+
+	// MaxSamplesPerSeries limits the maximum number of samples per series.
+	// This helps prevent queries with very long time ranges from consuming too much memory.
+	// Default: 0 (no limit)
+	MaxSamplesPerSeries int `yaml:"max_samples_per_series"`
+
+	// MaxLabelValues limits the maximum number of label values returned by label_values queries.
+	// Default: 0 (no limit)
+	MaxLabelValues int `yaml:"max_label_values"`
+
+	// MaxLabelNames limits the maximum number of label names returned by label_names queries.
+	// Default: 0 (no limit)
+	MaxLabelNames int `yaml:"max_label_names"`
+
+	// MaxConcurrentUpstreams limits how many upstream servers can be queried concurrently
+	// for a single request. This helps control memory usage when there are many server groups.
+	// Default: 0 (no limit - query all upstreams concurrently)
+	MaxConcurrentUpstreams int `yaml:"max_concurrent_upstreams"`
+
+	// MaxResponseSizeBytes limits the maximum size of aggregated response data in bytes.
+	// This is an estimate based on series count and sample count. Queries exceeding this
+	// limit will be rejected with an error.
+	// Default: 0 (no limit)
+	MaxResponseSizeBytes int64 `yaml:"max_response_size_bytes"`
 }

@@ -18,4 +18,5 @@ const (
 	ErrorExec     ErrorType = "execution"
 	ErrorBadData  ErrorType = "bad_data"
 	ErrorInternal ErrorType = "internal"
+	ErrorLimitHit ErrorType = "limit_exceeded"
 )
