@@ -130,7 +130,25 @@ func (p *ProxyStorage) ApplyConfig(c *proxyconfig.Config) error {
 		return fmt.Errorf("error applying config to one or more server group(s)")
 	}
 
-	multiApi, err := promclient.NewMultiAPI(apis, model.TimeFromUnix(0), nil, len(apis), false)
+	// Convert config limits to promclient.QueryLimits
+	var queryLimits *promclient.QueryLimits
+	if c.PromxyConfig.QueryLimits.MaxSeries > 0 ||
+		c.PromxyConfig.QueryLimits.MaxSamplesPerSeries > 0 ||
+		c.PromxyConfig.QueryLimits.MaxLabelValues > 0 ||
+		c.PromxyConfig.QueryLimits.MaxLabelNames > 0 ||
+		c.PromxyConfig.QueryLimits.MaxConcurrentUpstreams > 0 ||
+		c.PromxyConfig.QueryLimits.MaxResponseSizeBytes > 0 {
+		queryLimits = &promclient.QueryLimits{
+			MaxSeries:              c.PromxyConfig.QueryLimits.MaxSeries,
+			MaxSamplesPerSeries:    c.PromxyConfig.QueryLimits.MaxSamplesPerSeries,
+			MaxLabelValues:         c.PromxyConfig.QueryLimits.MaxLabelValues,
+			MaxLabelNames:          c.PromxyConfig.QueryLimits.MaxLabelNames,
+			MaxConcurrentUpstreams: c.PromxyConfig.QueryLimits.MaxConcurrentUpstreams,
+			MaxResponseSizeBytes:   c.PromxyConfig.QueryLimits.MaxResponseSizeBytes,
+		}
+	}
+
+	multiApi, err := promclient.NewMultiAPI(apis, model.TimeFromUnix(0), nil, len(apis), false, queryLimits)
 	if err != nil {
 		return err
 	}

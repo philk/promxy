@@ -200,3 +200,37 @@ promxy:
       # meaning if this servergroup returns and error and others don't the overall
       # query can still succeed
       ignore_error: true
+
+  # Query limits configuration to prevent memory exhaustion from problematic queries.
+  # All limits are optional and default to 0 (no limit).
+  query_limits:
+    # Maximum number of series a single query can return.
+    # Queries exceeding this limit will be rejected with an error.
+    # Example: 100000 (limit to 100k series per query)
+    max_series: 0
+
+    # Maximum number of samples per series.
+    # Helps prevent queries with very long time ranges from consuming too much memory.
+    # Example: 11000 (approximately 3 hours at 1 second resolution)
+    max_samples_per_series: 0
+
+    # Maximum number of label values returned by label_values queries.
+    # Helps prevent cardinality explosions from overwhelming memory.
+    # Example: 10000
+    max_label_values: 0
+
+    # Maximum number of label names returned by label_names queries.
+    # Example: 1000
+    max_label_names: 0
+
+    # Maximum number of upstream servers to query concurrently per request.
+    # Helps control memory usage when there are many server groups.
+    # Set to 0 for unlimited (query all upstreams concurrently).
+    # Example: 5 (query at most 5 upstreams at once)
+    max_concurrent_upstreams: 0
+
+    # Maximum estimated response size in bytes.
+    # Queries exceeding this limit will be rejected with an error.
+    # This is an estimate based on series count and sample count.
+    # Example: 104857600 (100MB)
+    max_response_size_bytes: 0

@@ -6,15 +6,37 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql"
 
 	"github.com/jacksontj/promxy/pkg/promhttputil"
+)
+
+var (
+	queryLimitExceeded = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "promxy_query_limit_exceeded_total",
+		Help: "Total number of queries that exceeded limits",
+	}, []string{"limit_type"})
+
+	querySeriesCount = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "promxy_query_series_count",
+		Help:    "Histogram of series counts returned by queries",
+		Buckets: prometheus.ExponentialBuckets(1, 2, 20), // 1, 2, 4, 8, ... 524288
+	})
+
+	queryResponseSize = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "promxy_query_response_size_bytes",
+		Help:    "Histogram of estimated response sizes in bytes",
+		Buckets: prometheus.ExponentialBuckets(1024, 2, 20), // 1KB, 2KB, 4KB, ... 512MB
+	})
 )
 
 // Since these error types magically add in their own prefixes, we need to get
@@ -61,9 +83,19 @@ func NormalizePromError(err error) error {
 // the specific API calls made through this multi client
 type MultiAPIMetricFunc func(i int, api, status string, took float64)
 
+// QueryLimits contains limit configuration for query operations
+type QueryLimits struct {
+	MaxSeries              int
+	MaxSamplesPerSeries    int
+	MaxLabelValues         int
+	MaxLabelNames          int
+	MaxConcurrentUpstreams int
+	MaxResponseSizeBytes   int64
+}
+
 // NewMustMultiAPI returns a MultiAPI
 func NewMustMultiAPI(apis []API, antiAffinity model.Time, metricFunc MultiAPIMetricFunc, requiredCount int, preferMax bool) *MultiAPI {
-	a, err := NewMultiAPI(apis, antiAffinity, metricFunc, requiredCount, preferMax)
+	a, err := NewMultiAPI(apis, antiAffinity, metricFunc, requiredCount, preferMax, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -71,7 +103,7 @@ func NewMustMultiAPI(apis []API, antiAffinity model.Time, metricFunc MultiAPIMet
 }
 
 // NewMultiAPI returns a MultiAPI
-func NewMultiAPI(apis []API, antiAffinity model.Time, metricFunc MultiAPIMetricFunc, requiredCount int, preferMax bool) (*MultiAPI, error) {
+func NewMultiAPI(apis []API, antiAffinity model.Time, metricFunc MultiAPIMetricFunc, requiredCount int, preferMax bool, limits *QueryLimits) (*MultiAPI, error) {
 	fingerprintCounts := make(map[model.Fingerprint]int)
 	apiFingerprints := make([]model.Fingerprint, len(apis))
 	for i, api := range apis {
@@ -91,6 +123,10 @@ func NewMultiAPI(apis []API, antiAffinity model.Time, metricFunc MultiAPIMetricF
 		}
 	}
 
+	if limits == nil {
+		limits = &QueryLimits{}
+	}
+
 	return &MultiAPI{
 		apis:            apis,
 		apiFingerprints: apiFingerprints,
@@ -98,6 +134,7 @@ func NewMultiAPI(apis []API, antiAffinity model.Time, metricFunc MultiAPIMetricF
 		metricFunc:      metricFunc,
 		requiredCount:   requiredCount,
 		preferMax:       preferMax,
+		limits:          limits,
 	}, nil
 }
 
@@ -109,6 +146,23 @@ type MultiAPI struct {
 	metricFunc      MultiAPIMetricFunc
 	requiredCount   int // number "per key" that we require to respond
 	preferMax       bool
+	limits          *QueryLimits
+}
+
+// SetLimits updates the query limits for this MultiAPI
+func (m *MultiAPI) SetLimits(limits *QueryLimits) {
+	if limits != nil {
+		m.limits = limits
+	}
+}
+
+// acquireSemaphore returns a semaphore channel and a release function if limits are configured
+func (m *MultiAPI) acquireSemaphore() (chan struct{}, func()) {
+	if m.limits == nil || m.limits.MaxConcurrentUpstreams <= 0 || m.limits.MaxConcurrentUpstreams >= len(m.apis) {
+		return nil, func() {}
+	}
+	sem := make(chan struct{}, m.limits.MaxConcurrentUpstreams)
+	return sem, func() {}
 }
 
 func (m *MultiAPI) recordMetric(i int, api, status string, took float64) {
@@ -132,10 +186,29 @@ func (m *MultiAPI) LabelValues(ctx context.Context, label string, matchers []str
 	resultChans := make([]chan chanResult, len(m.apis))
 	outstandingRequests := make(map[model.Fingerprint]int) // fingerprint -> outstanding
 
+	// Create semaphore for concurrency limiting
+	var sem chan struct{}
+	if m.limits != nil && m.limits.MaxConcurrentUpstreams > 0 && m.limits.MaxConcurrentUpstreams < len(m.apis) {
+		sem = make(chan struct{}, m.limits.MaxConcurrentUpstreams)
+	}
+
+	var wg sync.WaitGroup
 	for i, api := range m.apis {
 		resultChans[i] = make(chan chanResult, 1)
 		outstandingRequests[m.apiFingerprints[i]]++
+		wg.Add(1)
 		go func(i int, retChan chan chanResult, api API, label string) {
+			defer wg.Done()
+			// Acquire semaphore slot if configured
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-childContext.Done():
+					retChan <- chanResult{err: childContext.Err(), ls: m.apiFingerprints[i]}
+					return
+				}
+			}
 			start := time.Now()
 			result, w, err := api.LabelValues(childContext, label, matchers, startTime, endTime)
 			took := time.Since(start)
@@ -179,6 +252,12 @@ func (m *MultiAPI) LabelValues(ctx context.Context, label string, matchers []str
 				} else {
 					result = MergeLabelValues(result, ret.v)
 				}
+
+				// Check limit on label values
+				if m.limits != nil && m.limits.MaxLabelValues > 0 && len(result) > m.limits.MaxLabelValues {
+					queryLimitExceeded.WithLabelValues("max_label_values").Inc()
+					return nil, warnings.Warnings(), promhttputil.NewMaxLabelValuesError(len(result), m.limits.MaxLabelValues)
+				}
 			}
 		}
 	}
@@ -210,10 +289,29 @@ func (m *MultiAPI) LabelNames(ctx context.Context, matchers []string, startTime 
 	resultChans := make([]chan chanResult, len(m.apis))
 	outstandingRequests := make(map[model.Fingerprint]int) // fingerprint -> outstanding
 
+	// Create semaphore for concurrency limiting
+	var sem chan struct{}
+	if m.limits != nil && m.limits.MaxConcurrentUpstreams > 0 && m.limits.MaxConcurrentUpstreams < len(m.apis) {
+		sem = make(chan struct{}, m.limits.MaxConcurrentUpstreams)
+	}
+
+	var wg sync.WaitGroup
 	for i, api := range m.apis {
 		resultChans[i] = make(chan chanResult, 1)
 		outstandingRequests[m.apiFingerprints[i]]++
+		wg.Add(1)
 		go func(i int, retChan chan chanResult, api API) {
+			defer wg.Done()
+			// Acquire semaphore slot if configured
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-childContext.Done():
+					retChan <- chanResult{err: childContext.Err(), ls: m.apiFingerprints[i]}
+					return
+				}
+			}
 			start := time.Now()
 			result, w, err := api.LabelNames(childContext, matchers, startTime, endTime)
 			took := time.Since(start)
@@ -255,6 +353,12 @@ func (m *MultiAPI) LabelNames(ctx context.Context, matchers []string, startTime 
 				for _, v := range ret.v {
 					result[v] = struct{}{}
 				}
+
+				// Check limit on label names
+				if m.limits != nil && m.limits.MaxLabelNames > 0 && len(result) > m.limits.MaxLabelNames {
+					queryLimitExceeded.WithLabelValues("max_label_names").Inc()
+					return nil, warnings.Warnings(), promhttputil.NewMaxLabelNamesError(len(result), m.limits.MaxLabelNames)
+				}
 			}
 		}
 	}
@@ -291,10 +395,29 @@ func (m *MultiAPI) Query(ctx context.Context, query string, ts time.Time) (model
 	resultChans := make([]chan chanResult, len(m.apis))
 	outstandingRequests := make(map[model.Fingerprint]int) // fingerprint -> outstanding
 
+	// Create semaphore for concurrency limiting
+	var sem chan struct{}
+	if m.limits != nil && m.limits.MaxConcurrentUpstreams > 0 && m.limits.MaxConcurrentUpstreams < len(m.apis) {
+		sem = make(chan struct{}, m.limits.MaxConcurrentUpstreams)
+	}
+
+	var wg sync.WaitGroup
 	for i, api := range m.apis {
 		resultChans[i] = make(chan chanResult, 1)
 		outstandingRequests[m.apiFingerprints[i]]++
+		wg.Add(1)
 		go func(i int, retChan chan chanResult, api API, query string, ts time.Time) {
+			defer wg.Done()
+			// Acquire semaphore slot if configured
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-childContext.Done():
+					retChan <- chanResult{err: childContext.Err(), ls: m.apiFingerprints[i]}
+					return
+				}
+			}
 			start := time.Now()
 			result, w, err := api.Query(childContext, query, ts)
 			took := time.Since(start)
@@ -342,6 +465,16 @@ func (m *MultiAPI) Query(ctx context.Context, query string, ts time.Time) (model
 						return nil, warnings.Warnings(), err
 					}
 				}
+
+				// Check limits on merged result
+				if m.limits != nil {
+					if err := promhttputil.CheckValueLimits(result, m.limits.MaxSeries, m.limits.MaxSamplesPerSeries, m.limits.MaxResponseSizeBytes); err != nil {
+						if limErr, ok := err.(*promhttputil.LimitError); ok {
+							queryLimitExceeded.WithLabelValues(string(limErr.Type)).Inc()
+						}
+						return nil, warnings.Warnings(), err
+					}
+				}
 			}
 		}
 	}
@@ -351,6 +484,12 @@ func (m *MultiAPI) Query(ctx context.Context, query string, ts time.Time) (model
 		if successMap[k] < m.requiredCount {
 			return nil, warnings.Warnings(), errors.Wrap(lastError, "Unable to fetch from downstream servers")
 		}
+	}
+
+	// Record metrics
+	if result != nil {
+		querySeriesCount.Observe(float64(promhttputil.CountSeries(result)))
+		queryResponseSize.Observe(float64(promhttputil.EstimateValueSize(result)))
 	}
 
 	return result, warnings.Warnings(), nil
@@ -371,10 +510,29 @@ func (m *MultiAPI) QueryRange(ctx context.Context, query string, r v1.Range) (mo
 	resultChans := make([]chan chanResult, len(m.apis))
 	outstandingRequests := make(map[model.Fingerprint]int) // fingerprint -> outstanding
 
+	// Create semaphore for concurrency limiting
+	var sem chan struct{}
+	if m.limits != nil && m.limits.MaxConcurrentUpstreams > 0 && m.limits.MaxConcurrentUpstreams < len(m.apis) {
+		sem = make(chan struct{}, m.limits.MaxConcurrentUpstreams)
+	}
+
+	var wg sync.WaitGroup
 	for i, api := range m.apis {
 		resultChans[i] = make(chan chanResult, 1)
 		outstandingRequests[m.apiFingerprints[i]]++
+		wg.Add(1)
 		go func(i int, retChan chan chanResult, api API, query string, r v1.Range) {
+			defer wg.Done()
+			// Acquire semaphore slot if configured
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-childContext.Done():
+					retChan <- chanResult{err: childContext.Err(), ls: m.apiFingerprints[i]}
+					return
+				}
+			}
 			start := time.Now()
 			result, w, err := api.QueryRange(childContext, query, r)
 			took := time.Since(start)
@@ -422,6 +580,16 @@ func (m *MultiAPI) QueryRange(ctx context.Context, query string, r v1.Range) (mo
 						return nil, warnings.Warnings(), err
 					}
 				}
+
+				// Check limits on merged result
+				if m.limits != nil {
+					if err := promhttputil.CheckValueLimits(result, m.limits.MaxSeries, m.limits.MaxSamplesPerSeries, m.limits.MaxResponseSizeBytes); err != nil {
+						if limErr, ok := err.(*promhttputil.LimitError); ok {
+							queryLimitExceeded.WithLabelValues(string(limErr.Type)).Inc()
+						}
+						return nil, warnings.Warnings(), err
+					}
+				}
 			}
 		}
 	}
@@ -431,6 +599,12 @@ func (m *MultiAPI) QueryRange(ctx context.Context, query string, r v1.Range) (mo
 		if successMap[k] < m.requiredCount {
 			return nil, warnings.Warnings(), errors.Wrap(lastError, "Unable to fetch from downstream servers")
 		}
+	}
+
+	// Record metrics
+	if result != nil {
+		querySeriesCount.Observe(float64(promhttputil.CountSeries(result)))
+		queryResponseSize.Observe(float64(promhttputil.EstimateValueSize(result)))
 	}
 
 	return result, warnings.Warnings(), nil
@@ -451,10 +625,29 @@ func (m *MultiAPI) Series(ctx context.Context, matches []string, startTime time.
 	resultChans := make([]chan chanResult, len(m.apis))
 	outstandingRequests := make(map[model.Fingerprint]int) // fingerprint -> outstanding
 
+	// Create semaphore for concurrency limiting
+	var sem chan struct{}
+	if m.limits != nil && m.limits.MaxConcurrentUpstreams > 0 && m.limits.MaxConcurrentUpstreams < len(m.apis) {
+		sem = make(chan struct{}, m.limits.MaxConcurrentUpstreams)
+	}
+
+	var wg sync.WaitGroup
 	for i, api := range m.apis {
 		resultChans[i] = make(chan chanResult, 1)
 		outstandingRequests[m.apiFingerprints[i]]++
+		wg.Add(1)
 		go func(i int, retChan chan chanResult, api API) {
+			defer wg.Done()
+			// Acquire semaphore slot if configured
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-childContext.Done():
+					retChan <- chanResult{err: childContext.Err(), ls: m.apiFingerprints[i]}
+					return
+				}
+			}
 			start := time.Now()
 			result, w, err := api.Series(childContext, matches, startTime, endTime)
 			took := time.Since(start)
@@ -498,6 +691,12 @@ func (m *MultiAPI) Series(ctx context.Context, matches []string, startTime time.
 				} else {
 					result = MergeLabelSets(result, ret.v)
 				}
+
+				// Check limit on series count
+				if m.limits != nil && m.limits.MaxSeries > 0 && len(result) > m.limits.MaxSeries {
+					queryLimitExceeded.WithLabelValues("max_series").Inc()
+					return nil, warnings.Warnings(), promhttputil.NewMaxSeriesError(len(result), m.limits.MaxSeries)
+				}
 			}
 		}
 	}
@@ -527,11 +726,30 @@ func (m *MultiAPI) GetValue(ctx context.Context, start, end time.Time, matchers 
 	resultChans := make([]chan chanResult, len(m.apis))
 	outstandingRequests := make(map[model.Fingerprint]int) // fingerprint -> outstanding
 
+	// Create semaphore for concurrency limiting
+	var sem chan struct{}
+	if m.limits != nil && m.limits.MaxConcurrentUpstreams > 0 && m.limits.MaxConcurrentUpstreams < len(m.apis) {
+		sem = make(chan struct{}, m.limits.MaxConcurrentUpstreams)
+	}
+
 	// Scatter out all the queries
+	var wg sync.WaitGroup
 	for i, api := range m.apis {
 		resultChans[i] = make(chan chanResult, 1)
 		outstandingRequests[m.apiFingerprints[i]]++
+		wg.Add(1)
 		go func(i int, retChan chan chanResult, api API) {
+			defer wg.Done()
+			// Acquire semaphore slot if configured
+			if sem != nil {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-childContext.Done():
+					retChan <- chanResult{err: childContext.Err(), ls: m.apiFingerprints[i]}
+					return
+				}
+			}
 			queryStart := time.Now()
 			result, w, err := api.GetValue(childContext, start, end, matchers)
 			took := time.Since(queryStart)
@@ -579,6 +797,16 @@ func (m *MultiAPI) GetValue(ctx context.Context, start, end time.Time, matchers 
 						return nil, warnings.Warnings(), err
 					}
 				}
+
+				// Check limits on merged result
+				if m.limits != nil {
+					if err := promhttputil.CheckValueLimits(result, m.limits.MaxSeries, m.limits.MaxSamplesPerSeries, m.limits.MaxResponseSizeBytes); err != nil {
+						if limErr, ok := err.(*promhttputil.LimitError); ok {
+							queryLimitExceeded.WithLabelValues(string(limErr.Type)).Inc()
+						}
+						return nil, warnings.Warnings(), err
+					}
+				}
 			}
 		}
 	}
@@ -588,6 +816,12 @@ func (m *MultiAPI) GetValue(ctx context.Context, start, end time.Time, matchers 
 		if successMap[k] < m.requiredCount {
 			return nil, warnings.Warnings(), errors.Wrap(lastError, "Unable to fetch from downstream servers")
 		}
+	}
+
+	// Record metrics
+	if result != nil {
+		querySeriesCount.Observe(float64(promhttputil.CountSeries(result)))
+		queryResponseSize.Observe(float64(promhttputil.EstimateValueSize(result)))
 	}
 
 	return result, warnings.Warnings(), nil
